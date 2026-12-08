@@ -1,0 +1,4 @@
+timestamp_utc,city_slug,city_name,target_date,bucket,market_id,n_scenarios,model_prob,clob_ask,edge_net,depth_usd,stake_usd,status,outcome,pnl_usd,brier_model,brier_market
+2026-12-08 23:45:16,nyc,New York (KLGA),2026-12-09,50-51°F,7652586,82,0.6829,0.2500,0.4329,30.77,14.43,OPEN,,,,
+2026-12-08 23:45:16,miami,Miami (KMIA),2026-12-09,82-83°F,7652662,82,0.6829,0.1900,0.4929,32.21,15.00,OPEN,,,,
+2026-12-08 23:45:16,london,London (EGLC),2026-12-09,12°C,7651197,82,0.8049,0.5000,0.3049,57.86,15.00,OPEN,,,,
