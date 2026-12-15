@@ -1,23 +1,24 @@
 import csv
 import json
+import math
 import os
 import re
 from datetime import datetime, timedelta, timezone
 import requests
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (EnsembleRadar/2.0)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (EnsembleRadar/3.0-V2)"}
 CSV_FILE = "paper_trades.csv"
-BANKROLL_USD = 100.0
-KELLY_FRACTION = 0.25  # Kelly conservador al 25%
+INITIAL_BANKROLL_USD = 100.0
+KELLY_FRACTION = 0.10  # Kelly conservador al 10% sobre banca viva
 
 CITIES = [
-    {"slug": "nyc", "name": "New York (KLGA)", "lat": 40.7769, "lon": -73.8740, "unit": "fahrenheit", "bias": 0.8},
-    {"slug": "chicago", "name": "Chicago (KORD)", "lat": 41.9742, "lon": -87.9073, "unit": "fahrenheit", "bias": 0.8},
-    {"slug": "miami", "name": "Miami (KMIA)", "lat": 25.7959, "lon": -80.2870, "unit": "fahrenheit", "bias": 0.7},
-    {"slug": "dallas", "name": "Dallas (KDAL)", "lat": 32.8471, "lon": -96.8518, "unit": "fahrenheit", "bias": 0.8},
-    {"slug": "atlanta", "name": "Atlanta (KATL)", "lat": 33.6407, "lon": -84.4277, "unit": "fahrenheit", "bias": 0.8},
-    {"slug": "seattle", "name": "Seattle (KSEA)", "lat": 47.4502, "lon": -122.3088, "unit": "fahrenheit", "bias": 0.7},
-    {"slug": "london", "name": "London (EGLC)", "lat": 51.5048, "lon": 0.0495, "unit": "celsius", "bias": 0.4},
+    {"slug": "nyc", "name": "New York (KLGA)", "lat": 40.7769, "lon": -73.8740, "unit": "fahrenheit", "sigma": 2.2},
+    {"slug": "chicago", "name": "Chicago (KORD)", "lat": 41.9742, "lon": -87.9073, "unit": "fahrenheit", "sigma": 2.3},
+    {"slug": "miami", "name": "Miami (KMIA)", "lat": 25.7959, "lon": -80.2870, "unit": "fahrenheit", "sigma": 1.8},
+    {"slug": "dallas", "name": "Dallas (KDAL)", "lat": 32.8471, "lon": -96.8518, "unit": "fahrenheit", "sigma": 2.3},
+    {"slug": "atlanta", "name": "Atlanta (KATL)", "lat": 33.6407, "lon": -84.4277, "unit": "fahrenheit", "sigma": 2.2},
+    {"slug": "seattle", "name": "Seattle (KSEA)", "lat": 47.4502, "lon": -122.3088, "unit": "fahrenheit", "sigma": 2.0},
+    {"slug": "london", "name": "London (EGLC)", "lat": 51.5048, "lon": 0.0495, "unit": "celsius", "sigma": 1.2},
 ]
 
 CSV_FIELDS = [
@@ -26,6 +27,22 @@ CSV_FIELDS = [
     "depth_usd", "stake_usd", "status", "outcome", "pnl_usd",
     "brier_model", "brier_market"
 ]
+
+
+def norm_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def ensemble_gaussian_prob(members, lower, upper, sigma):
+    """Integra cada uno de los 82 escenarios con incertidumbre gaussiana real sobre [lower-0.5, upper+0.5]."""
+    if not members:
+        return 0.0
+    total_p = 0.0
+    for m in members:
+        p_hi = 1.0 if upper >= 900 else norm_cdf((upper + 0.5 - m) / sigma)
+        p_lo = 0.0 if lower <= -900 else norm_cdf((lower - 0.5 - m) / sigma)
+        total_p += max(0.0, p_hi - p_lo)
+    return total_p / len(members)
 
 
 def parse_iso(date_str):
@@ -56,8 +73,8 @@ def parse_bucket(label):
     return None
 
 
-def get_combined_ensemble(lat, lon, unit, target_date_str, bias_offset):
-    """Combina GFS (31) + ECMWF (51) = 82 escenarios físicos y ajusta el pico intra-horario."""
+def get_combined_ensemble(lat, lon, unit, target_date_str):
+    """Descarga los 82 escenarios físicos (GFS 31 + ECMWF 51) sin sesgo artificial."""
     url = (
         f"https://ensemble-api.open-meteo.com/v1/ensemble"
         f"?latitude={lat}&longitude={lon}"
@@ -78,7 +95,7 @@ def get_combined_ensemble(lat, lon, unit, target_date_str, bias_offset):
     members = []
     for key, values in daily.items():
         if key.startswith("temperature_2m_max") and idx < len(values) and values[idx] is not None:
-            members.append(float(values[idx]) + bias_offset)
+            members.append(float(values[idx]))
     return members
 
 
@@ -129,7 +146,6 @@ def save_trades(rows):
 
 
 def settle_resolved_trades(rows):
-    """Comprueba si los mercados de días anteriores ya resolvieron y calcula PnL y Brier Score."""
     updated = 0
     for row in rows:
         if row["status"] != "OPEN":
@@ -178,7 +194,7 @@ def main():
     target_dates = [now_utc.date(), (now_utc + timedelta(days=1)).date()]
 
     new_signals = 0
-    print(f"Escaneando 82 escenarios (GFS + ECMWF) en {len(CITIES)} ciudades...\n")
+    print(f"Escaneando V2 (82 escenarios + suavizado gaussiano) en {len(CITIES)} ciudades...\n")
 
     for dt in target_dates:
         date_str = dt.strftime("%Y-%m-%d")
@@ -188,17 +204,17 @@ def main():
                 continue
 
             end_dt = parse_iso(event.get("endDate"))
-            if end_dt and (end_dt - now_utc).total_seconds() < 6 * 3600:
+            if end_dt and (end_dt - now_utc).total_seconds() < 8 * 3600:
                 continue
 
-            members = get_combined_ensemble(
-                city["lat"], city["lon"], city["unit"], date_str, city["bias"]
-            )
+            members = get_combined_ensemble(city["lat"], city["lon"], city["unit"], date_str)
             if not members:
                 continue
 
-            rounded = [round(m) for m in members]
-            n_total = len(rounded)
+            n_total = len(members)
+            closed_pnl = sum(float(r["pnl_usd"]) for r in rows if r["status"] in ("WON", "LOST") and r["pnl_usd"])
+            open_exposure = sum(float(r["stake_usd"]) for r in rows if r["status"] == "OPEN" and r["stake_usd"])
+            live_bankroll = max(20.0, INITIAL_BANKROLL_USD + closed_pnl - open_exposure)
 
             for m in event.get("markets", []):
                 if m.get("closed"):
@@ -218,31 +234,31 @@ def main():
                     continue
 
                 poly_mid = float(prices[0])
-                hits = sum(1 for val in rounded if bounds[0] <= val <= bounds[1])
-                model_prob = hits / n_total
+                model_prob = ensemble_gaussian_prob(members, bounds[0], bounds[1], city["sigma"])
 
-                # Exigimos probabilidad mínima del 30% y ventaja preliminar >= 12%
-                if model_prob < 0.30 or (model_prob - poly_mid) < 0.12:
+                # Filtro preliminar: descartar cuotas extremas y ventajas irreales (>25%)
+                if model_prob < 0.25 or not (0.20 <= poly_mid <= 0.78):
+                    continue
+                if not (0.08 <= (model_prob - poly_mid) <= 0.25):
                     continue
 
                 best_ask, depth_usd = get_clob_best_ask(tokens[0])
-                if not best_ask or best_ask >= 0.85 or depth_usd < 15.0:
+                if not best_ask or not (0.22 <= best_ask <= 0.78) or depth_usd < 20.0:
                     continue
 
                 edge_net = model_prob - best_ask
-                if edge_net < 0.10:
+                if not (0.08 <= edge_net <= 0.22):
                     continue
 
-                # Criterio de Kelly fraccionado (25%) limitado al 15% de la banca y a la liquidez real
                 kelly_full = (model_prob - best_ask) / (1.0 - best_ask)
-                stake = round(min(BANKROLL_USD * KELLY_FRACTION * kelly_full, BANKROLL_USD * 0.15, depth_usd), 2)
+                stake = round(min(live_bankroll * KELLY_FRACTION * kelly_full, live_bankroll * 0.08, depth_usd), 2)
                 if stake < 1.0:
                     continue
 
                 print(
-                    f"[SEÑAL] {city['name']} ({date_str}) | {label} | "
-                    f"Modelo: {model_prob*100:.1f}% ({hits}/{n_total}) vs Ask: {best_ask*100:.1f}% | "
-                    f"Edge: +{edge_net*100:.1f}% | Kelly Stake: ${stake:.2f} (Liq: ${depth_usd:.0f})"
+                    f"[SEÑAL V2] {city['name']} ({date_str}) | {label} | "
+                    f"Modelo Gauss: {model_prob*100:.1f}% vs Ask: {best_ask*100:.1f}% | "
+                    f"Edge: +{edge_net*100:.1f}% | Stake: ${stake:.2f} (Banca viva: ${live_bankroll:.2f})"
                 )
 
                 key = (city["slug"], date_str, label)
@@ -272,7 +288,7 @@ def main():
     save_trades(rows)
     closed = [r for r in rows if r["status"] in ("WON", "LOST")]
     total_pnl = sum(float(r["pnl_usd"]) for r in closed) if closed else 0.0
-    print(f"\nResumen: {new_signals} señales nuevas guardadas | Total histórico: {len(rows)} | Cerradas: {len(closed)} | PnL simulado: ${total_pnl:+.2f}")
+    print(f"\nResumen V2: {new_signals} señales nuevas | Total histórico: {len(rows)} | Cerradas: {len(closed)} | PnL simulado: ${total_pnl:+.2f}")
 
 
 if __name__ == "__main__":
